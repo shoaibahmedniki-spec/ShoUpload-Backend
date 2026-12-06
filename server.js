@@ -53,28 +53,16 @@ async function processInBg(tasks) {
   for (const t of tasks) {
     let cloudUrl = null, errs = [];
     if (process.env.CLOUDINARY_URL) {
-      try {
-        const up = await cloudinary.uploader.upload(t.filePath, { resource_type: 'video', folder: 'shoupload' });
-        cloudUrl = up.secure_url;
-      } catch (ce) {
-        console.error('CLOUDINARY ERR:', ce.message);
-        errs.push('Cloud: ' + ce.message);
-      }
+      try { const up = await cloudinary.uploader.upload(t.filePath, { resource_type: 'video', folder: 'shoupload' }); cloudUrl = up.secure_url; }
+      catch (ce) { errs.push('Cloud: ' + ce.message); }
     }
     let aiRes = {};
     for (let i = 1; i <= 3; i++) {
       try { aiRes = await analyze(t.filePath, t.mimeType); break; }
-      catch (ae) {
-        console.error('AI ERR:', ae.message);
-        if (i === 3) errs.push('AI: ' + ae.message);
-        else await new Promise((r) => setTimeout(r, 4000));
-      }
+      catch (ae) { if (i === 3) errs.push('AI: ' + ae.message); else await new Promise((r) => setTimeout(r, 4000)); }
     }
     const db = await loadDb(), item = db.queue.find((q) => q.id === t.id);
-    if (item) {
-      Object.assign(item, aiRes, { publicUrl: cloudUrl || item.publicUrl, error: errs.length ? errs.join(' | ') : null });
-      await saveDb(db);
-    }
+    if (item) { Object.assign(item, aiRes, { publicUrl: cloudUrl || item.publicUrl, error: errs.length ? errs.join(' | ') : null }); await saveDb(db); }
     fs.unlink(t.filePath, () => {});
   }
 }
@@ -89,6 +77,11 @@ app.patch('/api/queue/:id', async (req, res) => {
   const db = await loadDb(), item = db.queue.find((q) => q.id === req.params.id);
   if (!item) return res.status(404).json({ error: 'Not found' });
   Object.assign(item, req.body); await saveDb(db); res.json({ queue: db.queue });
+});
+
+app.delete('/api/queue/:id', async (req, res) => {
+  const db = await loadDb(); db.queue = db.queue.filter((q) => q.id !== req.params.id);
+  await saveDb(db); res.json({ queue: db.queue });
 });
 
 app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res) => {
@@ -117,6 +110,19 @@ app.get('/auth/youtube/callback', async (req, res) => {
   res.send('YouTube connected permanently!');
 });
 
+app.get('/app', (_, res) => res.send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>ShoUpload</title><style>body{margin:0;background:#09090F;color:#fff;font-family:system-ui;padding:16px 16px 80px}.card{background:#1A1A28;border:1px solid #27273A;border-radius:18px;padding:14px;margin-bottom:12px}.btn{background:linear-gradient(135deg,#8B5CF6,#A855F7);color:#fff;border:0;border-radius:14px;padding:13px;width:100%;font-weight:700;font-size:14px}.row{display:flex;gap:10px;align-items:center}img{width:56px;height:84px;object-fit:cover;border-radius:10px;background:#09090F;border:1px solid #8B5CF655}.tag{color:#A855F7;font-size:12px}.cap{background:#09090F;padding:8px;border-radius:10px;font-size:11px;margin-top:6px}.sm{padding:6px 10px;border-radius:8px;border:0;font-size:11px;font-weight:600;margin-right:6px}</style></head><body>
+<h2 style="margin:0 0 12px">ShoUpload <span style="color:#A855F7">AI</span></h2>
+<div class="card"><input id="f" type="file" multiple accept="video/*" style="display:none" onchange="up(this.files)"><button class="btn" onclick="f.click()">+ Choose Videos (1-30 Auto-Schedule)</button><p id="st" style="font-size:12px;color:#10B981;margin:8px 0 0"></p></div>
+<div style="display:flex;justify-content:space-between;align-items:center;margin:10px 0"><b>30-Day Auto Queue</b><div><button class="sm" style="background:#27273A;color:#fff" onclick="location.href='/auth/youtube'">YouTube Auth</button><button class="sm" style="background:#8B5CF6;color:#fff" onclick="load()">Refresh</button></div></div>
+<div id="q"></div>
+<script>
+async function up(files){if(!files.length)return;st.textContent='Uploading '+files.length+' video(s)...';const fd=new FormData();for(const x of files)fd.append('videos',x);const r=await fetch('/api/videos/bulk-upload',{method:'POST',body:fd});const d=await r.json();st.textContent=d.message||d.error;setTimeout(load,2000);}
+async function del(id){await fetch('/api/queue/'+id,{method:'DELETE'});load();}
+async function ed(id,t,d){const nt=prompt('Title:',t);if(nt===null)return;const nd=prompt('Description:',d);if(nd===null)return;await fetch('/api/queue/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:nt,description:nd})});load();}
+async function load(){const r=await fetch('/api/queue');const {queue}=await r.json();q.innerHTML=queue.map(i=>{const th=(i.publicUrl||'').replace(/\.(mp4|mov|mkv|webm)$/i,'.jpg');const caps=(i.captions||[]).map(c=>c.time+' '+c.text).join('<br>');return '<div class="card"><div class="row">'+(th?'<img src="'+th+'">':'')+'<div style="flex:1"><b>'+i.title+'</b><div style="font-size:12px;color:#ccc;margin:4px 0">'+i.description+'</div><div class="tag">'+(i.hashtags||[]).join(' ')+' • '+(i.scheduledAt||'').slice(0,16).replace('T',' ')+' ('+i.status+')</div></div></div>'+(caps?'<div class="cap">'+caps+'</div>':'')+'<div style="margin-top:8px"><button class="sm" style="background:#8B5CF6;color:#fff" onclick=\\'ed("'+i.id+'",'+JSON.stringify(i.title)+','+JSON.stringify(i.description)+')\\'>Edit</button><button class="sm" style="background:#7f1d1d;color:#fca5a5" onclick=\\'del("'+i.id+'")\\'>Delete</button></div></div>'}).join('')||'No videos yet.';}
+load();
+</script></body></html>`));
+
 cron.schedule('* * * * *', async () => {
   const db = await loadDb(), now = new Date();
   for (const item of db.queue) {
@@ -139,7 +145,3 @@ cron.schedule('* * * * *', async () => {
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Permanent Mode Live'));
-app.delete('/api/queue/:id', async (req, res) => {
-  const db = await loadDb(); db.queue = db.queue.filter((q) => q.id !== req.params.id);
-  await saveDb(db); res.json({ queue: db.queue });
-});

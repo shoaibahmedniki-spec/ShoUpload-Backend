@@ -42,8 +42,7 @@ async function analyzeVideoWithGemini(filePath, mimeType) {
   }
   if (fileState.state === 'FAILED') throw new Error('Gemini video processing failed');
   const res = await ai.models.generateContent({
-    model: 'gemini-3.5-flash-lite'
-  
+    model: 'gemini-3.5-flash-lite',
     contents: [
       { fileData: { fileUri: fileState.uri, mimeType: fileState.mimeType } },
       { text: 'Watch this short vertical video and return ONLY JSON: {"title":"catchy title under 70 chars with #Shorts","description":"2-3 sentence description","hashtags":["#Shorts","#Reels"],"captions":[{"time":"00:00","text":"caption line"}]}' }
@@ -84,44 +83,5 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res)
     saveDb(db);
     res.json({ message: `Queued ${created.length} videos`, items: created });
   } catch (e) {
-    console.error('UPLOAD ERROR:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
-
-app.get('/auth/youtube', (_, res) => {
-  const url = getYouTubeOAuth().generateAuthUrl({ access_type: 'offline', prompt: 'consent', scope: ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly'] });
-  res.redirect(url);
-});
-
-app.get('/auth/youtube/callback', async (req, res) => {
-  const { tokens } = await getYouTubeOAuth().getToken(req.query.code);
-  const db = loadDb();
-  db.tokens.youtube = tokens;
-  saveDb(db);
-  res.send('YouTube connected for 30-day auto-publishing!');
-});
-
-cron.schedule('* * * * *', async () => {
-  const db = loadDb();
-  const now = new Date();
-  for (const item of db.queue) {
-    if (item.status !== 'scheduled' || new Date(item.scheduledAt) > now) continue;
-    item.status = 'publishing';
-    saveDb(db);
-    try {
-      if (item.platforms?.youtube) {
-        if (!db.tokens.youtube?.refresh_token) throw new Error('Authorize YouTube via /auth/youtube first');
-        const oauth2 = getYouTubeOAuth();
-        oauth2.setCredentials(db.tokens.youtube);
-        const yt = google.youtube({ version: 'v3', auth: oauth2 });
-        await yt.videos.insert({ part: ['snippet', 'status'], requestBody: { snippet: { title: item.title, description: `${item.description}\n\n${(item.hashtags || []).join(' ')}`, categoryId: '22' }, status: { privacyStatus: 'public', selfDeclaredMadeForKids: false } }, media: { body: fs.createReadStream(item.filePath) } });
-      }
-      item.status = 'published';
-      item.error = null;
-    } catch (e) { item.status = 'failed'; item.error = e.message; }
-    saveDb(db);
-  }
-});
-
-app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend running'));
+    console
+    

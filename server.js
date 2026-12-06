@@ -38,18 +38,11 @@ async function analyze(filePath, mimeType) {
 
 async function analyzeInBackground(ids) {
   for (const id of ids) {
-    const db = loadDb();
-    const item = db.queue.find((q) => q.id === id);
+    const db = loadDb(), item = db.queue.find((q) => q.id === id);
     if (!item) continue;
     for (let i = 1; i <= 3; i++) {
-      try {
-        const aiRes = await analyze(item.filePath, item.mimeType);
-        Object.assign(item, aiRes, { error: null });
-        break;
-      } catch (e) {
-        if (i === 3) item.error = e.message;
-        else await new Promise((r) => setTimeout(r, 4000));
-      }
+      try { Object.assign(item, await analyze(item.filePath, item.mimeType), { error: null }); break; }
+      catch (e) { if (i === 3) item.error = e.message; else await new Promise((r) => setTimeout(r, 4000)); }
     }
     saveDb(db);
   }
@@ -62,6 +55,11 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 31), (req, res) => {
   try {
     const files = req.files || [], db = loadDb();
     let d = new Date(); d.setHours(18, 30, 0, 0); if (d <= new Date()) d.setDate(d.getDate() + 1);
+    const sched = db.queue.filter((q) => q.status === 'scheduled');
+    if (sched.length > 0) {
+      d = new Date(Math.max(...sched.map((q) => new Date(q.scheduledAt).getTime())));
+      d.setDate(d.getDate() + 1);
+    }
     const items = [];
     for (let i = 0; i < files.length; i++) {
       const slot = new Date(d); slot.setDate(d.getDate() + i);
@@ -69,7 +67,7 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 31), (req, res) => {
       db.queue.push(item); items.push(item);
     }
     saveDb(db);
-    res.json({ message: `Queued ${items.length} videos! AI updating in background.`, items });
+    res.json({ message: `Queued ${items.length} videos (1 per day)!`, items });
     analyzeInBackground(items.map((x) => x.id));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -93,3 +91,8 @@ cron.schedule('* * * * *', async () => {
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Live'));
+app.patch('/api/queue/:id', (req, res) => {
+  const db = loadDb(), item = db.queue.find((q) => q.id === req.params.id);
+  if (!item) return res.status(404).json({ error: 'Not found' });
+  Object.assign(item, req.body); saveDb(db); res.json({ queue: db.queue });
+});

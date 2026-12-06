@@ -139,3 +139,7 @@ cron.schedule('* * * * *', async () => {
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Permanent Mode Live'));
+app.delete('/api/queue/:id', async (req, res) => {
+  const db = await loadDb(); db.queue = db.queue.filter((q) => q.id !== req.params.id);
+  await saveDb(db); res.json({ queue: db.queue });
+});

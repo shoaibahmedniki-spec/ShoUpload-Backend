@@ -36,22 +36,41 @@ async function analyze(filePath, mimeType) {
   return JSON.parse(r.text);
 }
 
+async function analyzeInBackground(ids) {
+  for (const id of ids) {
+    const db = loadDb();
+    const item = db.queue.find((q) => q.id === id);
+    if (!item) continue;
+    for (let i = 1; i <= 3; i++) {
+      try {
+        const aiRes = await analyze(item.filePath, item.mimeType);
+        Object.assign(item, aiRes, { error: null });
+        break;
+      } catch (e) {
+        if (i === 3) item.error = e.message;
+        else await new Promise((r) => setTimeout(r, 4000));
+      }
+    }
+    saveDb(db);
+  }
+}
+
 app.get('/', (_, res) => res.json({ status: 'ShoUpload Backend Live', hasGeminiKey: !!process.env.GEMINI_API_KEY, youtubeLinked: !!loadDb().tokens.youtube }));
 app.get('/api/queue', (_, res) => res.json({ queue: loadDb().queue }));
-app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res) => {
+
+app.post('/api/videos/bulk-upload', upload.array('videos', 31), (req, res) => {
   try {
-    const files = req.files || [];
-    const db = loadDb();
+    const files = req.files || [], db = loadDb();
     let d = new Date(); d.setHours(18, 30, 0, 0); if (d <= new Date()) d.setDate(d.getDate() + 1);
     const items = [];
     for (let i = 0; i < files.length; i++) {
       const slot = new Date(d); slot.setDate(d.getDate() + i);
-      let aiRes, err = null;
-      try { aiRes = await analyze(files[i].path, files[i].mimetype); } catch (e) { err = e.message; aiRes = { title: `${files[i].originalname} #Shorts`, description: `AI note: ${err}`, hashtags: ['#Shorts'], captions: [] }; }
-      const item = { id: `vid_${Date.now()}_${i}`, filePath: files[i].path, ...aiRes, scheduledAt: slot.toISOString(), status: 'scheduled', error: err };
+      const item = { id: `vid_${Date.now()}_${i}`, filePath: files[i].path, mimeType: files[i].mimetype, title: `${files[i].originalname} #Shorts`, description: 'AI is generating caption & description...', hashtags: ['#Shorts'], captions: [], scheduledAt: slot.toISOString(), status: 'scheduled', error: null };
       db.queue.push(item); items.push(item);
     }
-    saveDb(db); res.json({ message: `Queued ${items.length} videos`, items });
+    saveDb(db);
+    res.json({ message: `Queued ${items.length} videos! AI updating in background.`, items });
+    analyzeInBackground(items.map((x) => x.id));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

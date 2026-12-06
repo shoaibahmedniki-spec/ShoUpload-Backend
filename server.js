@@ -28,16 +28,19 @@ const upload = multer({
   })
 });
 
-const ai = process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }) : null;
+const getAi = () => process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }) : null;
 const getYouTubeOAuth = () => new google.auth.OAuth2(process.env.YOUTUBE_CLIENT_ID, process.env.YOUTUBE_CLIENT_SECRET, `${process.env.BASE_URL}/auth/youtube/callback`);
 
 async function analyzeVideoWithGemini(filePath, mimeType) {
+  const ai = getAi();
+  if (!ai) throw new Error('GEMINI_API_KEY missing in Render Environment');
   const uploaded = await ai.files.upload({ file: filePath, config: { mimeType: mimeType || 'video/mp4' } });
   let fileState = uploaded;
   while (fileState.state === 'PROCESSING') {
     await new Promise((r) => setTimeout(r, 3000));
     fileState = await ai.files.get({ name: uploaded.name });
   }
+  if (fileState.state === 'FAILED') throw new Error('Gemini video processing failed');
   const res = await ai.models.generateContent({
     model: 'gemini-2.5-flash',
     contents: [
@@ -49,7 +52,7 @@ async function analyzeVideoWithGemini(filePath, mimeType) {
   return JSON.parse(res.text);
 }
 
-app.get('/', (_, res) => res.json({ status: 'ShoUpload Backend Live' }));
+app.get('/', (_, res) => res.json({ status: 'ShoUpload Backend Live', hasGeminiKey: !!process.env.GEMINI_API_KEY, youtubeLinked: !!loadDb().tokens.youtube }));
 app.get('/api/queue', (_, res) => res.json({ queue: loadDb().queue }));
 
 app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res) => {
@@ -64,14 +67,25 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res)
     for (let i = 0; i < files.length; i++) {
       const slot = new Date(nextDate);
       slot.setDate(nextDate.getDate() + i);
-      const aiRes = ai ? await analyzeVideoWithGemini(files[i].path, files[i].mimetype) : { title: `${path.parse(files[i].originalname).name} #Shorts`, description: 'Add GEMINI_API_KEY in Render env', hashtags: ['#Shorts'], captions: [] };
-      const item = { id: `vid_${Date.now()}_${i}`, filePath: files[i].path, publicUrl: `${process.env.BASE_URL}/uploads/${files[i].filename}`, ...aiRes, platforms, scheduledAt: slot.toISOString(), status: 'scheduled', error: null };
+      let aiRes;
+      let aiWarning = null;
+      try {
+        aiRes = await analyzeVideoWithGemini(files[i].path, files[i].mimetype);
+      } catch (aiErr) {
+        console.error('AI ERROR:', aiErr);
+        aiWarning = aiErr.message;
+        aiRes = { title: `${path.parse(files[i].originalname).name} #Shorts`, description: `AI note: ${aiErr.message}`, hashtags: ['#Shorts'], captions: [] };
+      }
+      const item = { id: `vid_${Date.now()}_${i}`, filePath: files[i].path, publicUrl: `${process.env.BASE_URL}/uploads/${files[i].filename}`, ...aiRes, platforms, scheduledAt: slot.toISOString(), status: 'scheduled', error: aiWarning };
       db.queue.push(item);
       created.push(item);
     }
     saveDb(db);
     res.json({ message: `Queued ${created.length} videos`, items: created });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    console.error('UPLOAD ERROR:', e);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.get('/auth/youtube', (_, res) => {
@@ -103,10 +117,10 @@ cron.schedule('* * * * *', async () => {
         await yt.videos.insert({ part: ['snippet', 'status'], requestBody: { snippet: { title: item.title, description: `${item.description}\n\n${(item.hashtags || []).join(' ')}`, categoryId: '22' }, status: { privacyStatus: 'public', selfDeclaredMadeForKids: false } }, media: { body: fs.createReadStream(item.filePath) } });
       }
       item.status = 'published';
+      item.error = null;
     } catch (e) { item.status = 'failed'; item.error = e.message; }
     saveDb(db);
   }
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend running'));
-    

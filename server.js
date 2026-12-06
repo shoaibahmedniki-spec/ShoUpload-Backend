@@ -4,22 +4,39 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import cron from 'node-cron';
+import axios from 'axios';
 import dotenv from 'dotenv';
 import { google } from 'googleapis';
 import { GoogleGenAI } from '@google/genai';
+import { MongoClient } from 'mongodb';
+import { v2 as cloudinary } from 'cloudinary';
 
 dotenv.config();
 const app = express();
 app.use(cors());
 app.use(express.json());
-const UPLOAD_DIR = path.resolve('./uploads');
-const DB_FILE = path.resolve('./db.json');
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-app.use('/uploads', express.static(UPLOAD_DIR));
+const upload = multer({ dest: '/tmp/uploads' });
 
-const loadDb = () => fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf-8')) : { tokens: { youtube: null }, queue: [] };
-const saveDb = (db) => fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
-const upload = multer({ dest: UPLOAD_DIR });
+let dbCol = null;
+if (process.env.MONGODB_URI) {
+  const client = new MongoClient(process.env.MONGODB_URI);
+  await client.connect();
+  dbCol = client.db('shoupload').collection('state');
+}
+
+async function loadDb() {
+  if (dbCol) {
+    const doc = await dbCol.findOne({ _id: 'main' });
+    return doc || { _id: 'main', tokens: { youtube: null }, queue: [] };
+  }
+  return fs.existsSync('./db.json') ? JSON.parse(fs.readFileSync('./db.json', 'utf-8')) : { tokens: { youtube: null }, queue: [] };
+}
+
+async function saveDb(db) {
+  if (dbCol) await dbCol.updateOne({ _id: 'main' }, { $set: { tokens: db.tokens, queue: db.queue } }, { upsert: true });
+  else fs.writeFileSync('./db.json', JSON.stringify(db, null, 2));
+}
+
 const getAi = () => process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }) : null;
 const getYt = () => new google.auth.OAuth2(process.env.YOUTUBE_CLIENT_ID, process.env.YOUTUBE_CLIENT_SECRET, `${process.env.BASE_URL}/auth/youtube/callback`);
 
@@ -36,63 +53,86 @@ async function analyze(filePath, mimeType) {
   return JSON.parse(r.text);
 }
 
-async function analyzeInBackground(ids) {
-  for (const id of ids) {
-    const db = loadDb(), item = db.queue.find((q) => q.id === id);
-    if (!item) continue;
-    for (let i = 1; i <= 3; i++) {
-      try { Object.assign(item, await analyze(item.filePath, item.mimeType), { error: null }); break; }
-      catch (e) { if (i === 3) item.error = e.message; else await new Promise((r) => setTimeout(r, 4000)); }
+async function processInBg(tasks) {
+  for (const t of tasks) {
+    let cloudUrl = null;
+    if (process.env.CLOUDINARY_URL) {
+      const up = await cloudinary.uploader.upload(t.filePath, { resource_type: 'video', folder: 'shoupload' });
+      cloudUrl = up.secure_url;
     }
-    saveDb(db);
+    let aiRes = {}, err = null;
+    for (let i = 1; i <= 3; i++) {
+      try { aiRes = await analyze(t.filePath, t.mimeType); err = null; break; }
+      catch (e) { err = e.message; if (i < 3) await new Promise((r) => setTimeout(r, 4000)); }
+    }
+    const db = await loadDb();
+    const item = db.queue.find((q) => q.id === t.id);
+    if (item) {
+      Object.assign(item, aiRes, { publicUrl: cloudUrl || item.publicUrl, error: err });
+      await saveDb(db);
+    }
+    fs.unlink(t.filePath, () => {});
   }
 }
 
-app.get('/', (_, res) => res.json({ status: 'ShoUpload Backend Live', hasGeminiKey: !!process.env.GEMINI_API_KEY, youtubeLinked: !!loadDb().tokens.youtube }));
-app.get('/api/queue', (_, res) => res.json({ queue: loadDb().queue }));
+app.get('/', async (_, res) => {
+  const db = await loadDb();
+  res.json({ status: 'ShoUpload Backend Live', mongoConnected: !!dbCol, cloudinaryEnabled: !!process.env.CLOUDINARY_URL, youtubeLinked: !!db.tokens.youtube });
+});
+app.get('/api/queue', async (_, res) => res.json({ queue: (await loadDb()).queue }));
 
-app.post('/api/videos/bulk-upload', upload.array('videos', 31), (req, res) => {
+app.patch('/api/queue/:id', async (req, res) => {
+  const db = await loadDb(), item = db.queue.find((q) => q.id === req.params.id);
+  if (!item) return res.status(404).json({ error: 'Not found' });
+  Object.assign(item, req.body); await saveDb(db); res.json({ queue: db.queue });
+});
+
+app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res) => {
   try {
-    const files = req.files || [], db = loadDb();
+    const files = req.files || [], db = await loadDb();
     let d = new Date(); d.setHours(18, 30, 0, 0); if (d <= new Date()) d.setDate(d.getDate() + 1);
     const sched = db.queue.filter((q) => q.status === 'scheduled');
-    if (sched.length > 0) {
-      d = new Date(Math.max(...sched.map((q) => new Date(q.scheduledAt).getTime())));
-      d.setDate(d.getDate() + 1);
-    }
-    const items = [];
+    if (sched.length > 0) { d = new Date(Math.max(...sched.map((q) => new Date(q.scheduledAt).getTime()))); d.setDate(d.getDate() + 1); }
+    const items = [], tasks = [];
     for (let i = 0; i < files.length; i++) {
       const slot = new Date(d); slot.setDate(d.getDate() + i);
-      const item = { id: `vid_${Date.now()}_${i}`, filePath: files[i].path, mimeType: files[i].mimetype, title: `${files[i].originalname} #Shorts`, description: 'AI is generating caption & description...', hashtags: ['#Shorts'], captions: [], scheduledAt: slot.toISOString(), status: 'scheduled', error: null };
-      db.queue.push(item); items.push(item);
+      const id = `vid_${Date.now()}_${i}`;
+      items.push({ id, title: `${files[i].originalname} #Shorts`, description: 'Uploading to cloud & generating AI captions...', hashtags: ['#Shorts'], captions: [], publicUrl: null, scheduledAt: slot.toISOString(), status: 'scheduled', error: null });
+      tasks.push({ id, filePath: files[i].path, mimeType: files[i].mimetype });
     }
-    saveDb(db);
-    res.json({ message: `Queued ${items.length} videos (1 per day)!`, items });
-    analyzeInBackground(items.map((x) => x.id));
+    db.queue.push(...items); await saveDb(db);
+    res.json({ message: `Queued ${items.length} videos permanently!`, items });
+    processInBg(tasks);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/auth/youtube', (_, res) => res.redirect(getYt().generateAuthUrl({ access_type: 'offline', prompt: 'consent', scope: ['https://www.googleapis.com/auth/youtube.upload'] })));
-app.get('/auth/youtube/callback', async (req, res) => { const { tokens } = await getYt().getToken(req.query.code); const db = loadDb(); db.tokens.youtube = tokens; saveDb(db); res.send('YouTube connected!'); });
+app.get('/auth/youtube/callback', async (req, res) => {
+  const { tokens } = await getYt().getToken(req.query.code);
+  const db = await loadDb(); db.tokens.youtube = tokens; await saveDb(db);
+  res.send('YouTube connected permanently!');
+});
 
 cron.schedule('* * * * *', async () => {
-  const db = loadDb(), now = new Date();
+  const db = await loadDb(), now = new Date();
   for (const item of db.queue) {
     if (item.status !== 'scheduled' || new Date(item.scheduledAt) > now) continue;
-    item.status = 'publishing'; saveDb(db);
+    item.status = 'publishing'; await saveDb(db);
     try {
       if (!db.tokens.youtube?.refresh_token) throw new Error('Authorize YouTube via /auth/youtube');
+      if (!item.publicUrl) throw new Error('Cloud video URL missing');
       const o = getYt(); o.setCredentials(db.tokens.youtube);
-      await google.youtube({ version: 'v3', auth: o }).videos.insert({ part: ['snippet', 'status'], requestBody: { snippet: { title: item.title, description: `${item.description}\n\n${(item.hashtags || []).join(' ')}`, categoryId: '22' }, status: { privacyStatus: 'public', selfDeclaredMadeForKids: false } }, media: { body: fs.createReadStream(item.filePath) } });
+      const vidStream = await axios.get(item.publicUrl, { responseType: 'stream' });
+      await google.youtube({ version: 'v3', auth: o }).videos.insert({
+        part: ['snippet', 'status'],
+        requestBody: { snippet: { title: item.title, description: `${item.description}\n\n${(item.hashtags || []).join(' ')}`, categoryId: '22' }, status: { privacyStatus: 'public', selfDeclaredMadeForKids: false } },
+        media: { body: vidStream.data }
+      });
       item.status = 'published'; item.error = null;
     } catch (e) { item.status = 'failed'; item.error = e.message; }
-    saveDb(db);
+    await saveDb(db);
   }
 });
 
-app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Live'));
-app.patch('/api/queue/:id', (req, res) => {
-  const db = loadDb(), item = db.queue.find((q) => q.id === req.params.id);
-  if (!item) return res.status(404).json({ error: 'Not found' });
-  Object.assign(item, req.body); saveDb(db); res.json({ queue: db.queue });
-});
+app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Permanent Mode Live'));
+                  

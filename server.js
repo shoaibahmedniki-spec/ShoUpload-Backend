@@ -42,7 +42,8 @@ async function analyzeVideoWithGemini(filePath, mimeType) {
   }
   if (fileState.state === 'FAILED') throw new Error('Gemini video processing failed');
   const res = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.5-flash-lite'
+  
     contents: [
       { fileData: { fileUri: fileState.uri, mimeType: fileState.mimeType } },
       { text: 'Watch this short vertical video and return ONLY JSON: {"title":"catchy title under 70 chars with #Shorts","description":"2-3 sentence description","hashtags":["#Shorts","#Reels"],"captions":[{"time":"00:00","text":"caption line"}]}' }

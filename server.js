@@ -1,5 +1,4 @@
 import fs from 'fs';
-import path from 'path';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -25,10 +24,7 @@ if (process.env.MONGODB_URI) {
 }
 
 async function loadDb() {
-  if (dbCol) {
-    const doc = await dbCol.findOne({ _id: 'main' });
-    return doc || { _id: 'main', tokens: { youtube: null }, queue: [] };
-  }
+  if (dbCol) return (await dbCol.findOne({ _id: 'main' })) || { _id: 'main', tokens: { youtube: null }, queue: [] };
   return fs.existsSync('./db.json') ? JSON.parse(fs.readFileSync('./db.json', 'utf-8')) : { tokens: { youtube: null }, queue: [] };
 }
 
@@ -55,20 +51,28 @@ async function analyze(filePath, mimeType) {
 
 async function processInBg(tasks) {
   for (const t of tasks) {
-    let cloudUrl = null;
+    let cloudUrl = null, errs = [];
     if (process.env.CLOUDINARY_URL) {
-      const up = await cloudinary.uploader.upload(t.filePath, { resource_type: 'video', folder: 'shoupload' });
-      cloudUrl = up.secure_url;
+      try {
+        const up = await cloudinary.uploader.upload(t.filePath, { resource_type: 'video', folder: 'shoupload' });
+        cloudUrl = up.secure_url;
+      } catch (ce) {
+        console.error('CLOUDINARY ERR:', ce.message);
+        errs.push('Cloud: ' + ce.message);
+      }
     }
-    let aiRes = {}, err = null;
+    let aiRes = {};
     for (let i = 1; i <= 3; i++) {
-      try { aiRes = await analyze(t.filePath, t.mimeType); err = null; break; }
-      catch (e) { err = e.message; if (i < 3) await new Promise((r) => setTimeout(r, 4000)); }
+      try { aiRes = await analyze(t.filePath, t.mimeType); break; }
+      catch (ae) {
+        console.error('AI ERR:', ae.message);
+        if (i === 3) errs.push('AI: ' + ae.message);
+        else await new Promise((r) => setTimeout(r, 4000));
+      }
     }
-    const db = await loadDb();
-    const item = db.queue.find((q) => q.id === t.id);
+    const db = await loadDb(), item = db.queue.find((q) => q.id === t.id);
     if (item) {
-      Object.assign(item, aiRes, { publicUrl: cloudUrl || item.publicUrl, error: err });
+      Object.assign(item, aiRes, { publicUrl: cloudUrl || item.publicUrl, error: errs.length ? errs.join(' | ') : null });
       await saveDb(db);
     }
     fs.unlink(t.filePath, () => {});
@@ -101,7 +105,7 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res)
       tasks.push({ id, filePath: files[i].path, mimeType: files[i].mimetype });
     }
     db.queue.push(...items); await saveDb(db);
-    res.json({ message: `Queued ${items.length} videos permanently!`, items });
+    res.json({ message: `Queued ${items.length} videos!`, items });
     processInBg(tasks);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -135,4 +139,3 @@ cron.schedule('* * * * *', async () => {
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Permanent Mode Live'));
-                  

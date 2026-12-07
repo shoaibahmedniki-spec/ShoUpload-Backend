@@ -69,7 +69,7 @@ async function processInBg(tasks) {
 
 async function publishItem(item, db) {
   if (!db.tokens.youtube?.refresh_token) throw new Error('Authorize YouTube via /auth/youtube');
-  if (!item.publicUrl) throw new Error('Video still uploading to Cloudinary or missing URL');
+  if (!item.publicUrl) throw new Error('Cloud video URL missing');
   const o = getYt(); o.setCredentials(db.tokens.youtube);
   const vidStream = await axios.get(item.publicUrl, { responseType: 'stream' });
   await google.youtube({ version: 'v3', auth: o }).videos.insert({
@@ -77,6 +77,20 @@ async function publishItem(item, db) {
     requestBody: { snippet: { title: item.title, description: `${item.description}\n\n${(item.hashtags || []).join(' ')}`, categoryId: '22' }, status: { privacyStatus: 'public', selfDeclaredMadeForKids: false } },
     media: { body: vidStream.data }
   });
+}
+
+function getNextSlots(existingQueue, count, perDay) {
+  const taken = new Set(existingQueue.filter((q) => q.status === 'scheduled').map((q) => new Date(q.scheduledAt).getTime()));
+  const hours = perDay === 2 ? [[13, 0], [18, 30]] : [[18, 30]];
+  const slots = [], now = new Date();
+  for (let day = 0; slots.length < count && day < 120; day++) {
+    for (const [hh, mm] of hours) {
+      if (slots.length >= count) break;
+      const d = new Date(); d.setDate(d.getDate() + day); d.setHours(hh, mm, 0, 0);
+      if (d > now && !taken.has(d.getTime())) { slots.push(d.toISOString()); taken.add(d.getTime()); }
+    }
+  }
+  return slots;
 }
 
 app.get('/', async (_, res) => {
@@ -99,32 +113,23 @@ app.delete('/api/queue/:id', async (req, res) => {
 app.post('/api/queue/:id/publish-now', async (req, res) => {
   const db = await loadDb(), item = db.queue.find((q) => q.id === req.params.id);
   if (!item) return res.status(404).json({ error: 'Not found' });
-  try {
-    item.status = 'publishing'; await saveDb(db);
-    await publishItem(item, db);
-    item.status = 'published'; item.error = null; await saveDb(db);
-    res.json({ ok: true });
-  } catch (e) {
-    item.status = 'failed'; item.error = e.message; await saveDb(db);
-    res.status(500).json({ error: e.message });
-  }
+  try { item.status = 'publishing'; await saveDb(db); await publishItem(item, db); item.status = 'published'; item.error = null; await saveDb(db); res.json({ ok: true }); }
+  catch (e) { item.status = 'failed'; item.error = e.message; await saveDb(db); res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/videos/bulk-upload', upload.array('videos', 31), async (req, res) => {
   try {
     const files = req.files || [], db = await loadDb();
-    let d = new Date(); d.setHours(18, 30, 0, 0); if (d <= new Date()) d.setDate(d.getDate() + 1);
-    const sched = db.queue.filter((q) => q.status === 'scheduled');
-    if (sched.length > 0) { d = new Date(Math.max(...sched.map((q) => new Date(q.scheduledAt).getTime()))); d.setDate(d.getDate() + 1); }
+    const perDay = Number(req.body.perDay || 1);
+    const slots = getNextSlots(db.queue, files.length, perDay);
     const items = [], tasks = [];
     for (let i = 0; i < files.length; i++) {
-      const slot = new Date(d); slot.setDate(d.getDate() + i);
       const id = `vid_${Date.now()}_${i}`;
-      items.push({ id, title: `${files[i].originalname} #Shorts`, description: 'Uploading to cloud & generating AI captions...', hashtags: ['#Shorts'], captions: [], publicUrl: null, scheduledAt: slot.toISOString(), status: 'scheduled', error: null });
+      items.push({ id, title: `${files[i].originalname} #Shorts`, description: 'Uploading to cloud & generating AI captions...', hashtags: ['#Shorts'], captions: [], publicUrl: null, scheduledAt: slots[i], status: 'scheduled', error: null });
       tasks.push({ id, filePath: files[i].path, mimeType: files[i].mimetype });
     }
     db.queue.push(...items); await saveDb(db);
-    res.json({ message: `Queued ${items.length} videos!`, items });
+    res.json({ message: `Queued ${items.length} videos (${perDay}/day)!`, items });
     processInBg(tasks);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -136,17 +141,17 @@ app.get('/auth/youtube/callback', async (req, res) => {
   res.send('YouTube connected permanently!');
 });
 
-app.get('/app', (_, res) => res.send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>ShoUpload</title><style>*{box-sizing:border-box}body{margin:0;background:#09090F;color:#F4F4F8;font-family:system-ui,-apple-system,sans-serif;padding:42px 16px 125px}.hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.logo{display:flex;align-items:center;gap:8px;font-size:18px;font-weight:800}.badge{background:#8B5CF633;color:#C084FC;font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid #8B5CF666}.card{background:#1A1A28;border:1px solid #27273A;border-radius:20px;padding:15px;margin-bottom:12px}.today{background:linear-gradient(145deg,#8B5CF626,#1A1A28);border:1px solid #A855F766}.btn{background:linear-gradient(135deg,#8B5CF6,#A855F7);color:#fff;border:0;border-radius:14px;padding:13px;width:100%;font-weight:700;font-size:14px}.row{display:flex;gap:12px;align-items:flex-start}img.th{width:58px;height:86px;object-fit:cover;border-radius:12px;background:#09090F;border:1px solid #8B5CF655;flex-shrink:0}.tag{color:#C084FC;font-size:11px;margin-top:4px}.cap{background:#09090F;padding:9px;border-radius:12px;font-size:11px;margin-top:8px;border:1px solid #27273A}.sm{padding:6px 12px;border-radius:10px;border:0;font-size:11px;font-weight:600;margin-right:6px}.nav{position:fixed;bottom:0;left:0;right:0;background:#12121CF2;border-top:1px solid #27273A;display:flex;justify-content:space-around;padding:10px 4px 54px;backdrop-filter:blur(10px)}.nb{background:none;border:0;color:#9CA3AF;font-size:12px;font-weight:600;padding:8px 14px;border-radius:12px}.nb.act{background:#8B5CF633;color:#C084FC}.hide{display:none}.mbg{position:fixed;inset:0;background:#000B;display:none;align-items:center;justify-content:center;padding:16px;z-index:50}.mcard{background:#12121C;border:1px solid #27273A;border-radius:22px;padding:16px;width:100%;max-width:400px}input,textarea{width:100%;background:#09090F;color:#fff;border:1px solid #27273A;border-radius:10px;padding:9px;font-size:12px;margin:6px 0 10px}</style></head><body>
+app.get('/app', (_, res) => res.send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>ShoUpload</title><style>*{box-sizing:border-box}body{margin:0;background:#09090F;color:#F4F4F8;font-family:system-ui,-apple-system,sans-serif;padding:42px 16px 125px}.hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.logo{display:flex;align-items:center;gap:8px;font-size:18px;font-weight:800}.badge{background:#8B5CF633;color:#C084FC;font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid #8B5CF666}.card{background:#1A1A28;border:1px solid #27273A;border-radius:20px;padding:15px;margin-bottom:12px}.today{background:linear-gradient(145deg,#8B5CF626,#1A1A28);border:1px solid #A855F766}.btn{background:linear-gradient(135deg,#8B5CF6,#A855F7);color:#fff;border:0;border-radius:14px;padding:13px;width:100%;font-weight:700;font-size:14px}.row{display:flex;gap:12px;align-items:flex-start}img.th{width:58px;height:86px;object-fit:cover;border-radius:12px;background:#09090F;border:1px solid #8B5CF655;flex-shrink:0}.tag{color:#C084FC;font-size:11px;margin-top:4px}.cap{background:#09090F;padding:9px;border-radius:12px;font-size:11px;margin-top:8px;border:1px solid #27273A}.sm{padding:6px 12px;border-radius:10px;border:0;font-size:11px;font-weight:600;margin-right:6px}.nav{position:fixed;bottom:0;left:0;right:0;background:#12121CF2;border-top:1px solid #27273A;display:flex;justify-content:space-around;padding:10px 4px 54px;backdrop-filter:blur(10px)}.nb{background:none;border:0;color:#9CA3AF;font-size:12px;font-weight:600;padding:8px 14px;border-radius:12px}.nb.act{background:#8B5CF633;color:#C084FC}.hide{display:none}.mbg{position:fixed;inset:0;background:#000B;display:none;align-items:center;justify-content:center;padding:16px;z-index:50}.mcard{background:#12121C;border:1px solid #27273A;border-radius:22px;padding:16px;width:100%;max-width:400px}input,textarea,select{width:100%;background:#09090F;color:#fff;border:1px solid #27273A;border-radius:10px;padding:10px;font-size:12px;margin:6px 0 12px}</style></head><body>
 <div class="hdr"><div class="logo"><span>ShoUpload</span><span class="badge">AI</span></div><button class="sm" style="background:#1A1A28;color:#C084FC;border:1px solid #27273A" onclick="load()">Refresh</button></div>
-<div id="v-home"><div class="card"><div style="font-weight:700;font-size:15px;margin-bottom:4px">Bulk Upload (Daily Auto-Post)</div><div style="font-size:12px;color:#A1A1AA;margin-bottom:12px">Select 1-30 videos. AI watches each video to generate captions & descriptions, then schedules 1 per day at 6:30 PM IST.</div><input id="f" type="file" multiple accept="video/*" style="display:none" onchange="up(this.files)"><button class="btn" onclick="f.click()">+ Choose Videos from Phone</button><p id="st" style="font-size:12px;color:#10B981;margin:10px 0 0"></p></div><div class="card"><div style="font-weight:700;font-size:13px">Cloud Status</div><div style="font-size:12px;color:#10B981;margin-top:4px">Connected to Render + MongoDB + Cloudinary</div></div></div>
+<div id="v-home"><div class="card"><div style="font-weight:700;font-size:15px;margin-bottom:4px">Bulk Upload (Daily Auto-Post)</div><div style="font-size:12px;color:#A1A1AA;margin-bottom:8px">AI watches each video to generate captions & descriptions, then auto-publishes at peak IST times.</div><select id="pd"><option value="1">1 Video / Day (6:30 PM IST)</option><option value="2">2 Videos / Day (1:00 PM & 6:30 PM IST)</option></select><input id="f" type="file" multiple accept="video/*" style="display:none" onchange="up(this.files)"><button class="btn" onclick="f.click()">+ Choose Videos from Phone</button><p id="st" style="font-size:12px;color:#10B981;margin:10px 0 0"></p></div><div class="card"><div style="font-weight:700;font-size:13px">Cloud Status</div><div style="font-size:12px;color:#10B981;margin-top:4px">Connected to Render + MongoDB + Cloudinary</div></div></div>
 <div id="v-cal" class="hide"><div id="q"></div></div>
-<div id="v-set" class="hide"><div class="card"><div style="font-weight:700;margin-bottom:6px">YouTube Shorts Connection</div><div style="font-size:12px;color:#A1A1AA;margin-bottom:10px">Authorize your YouTube channel once for 30-day automatic uploads.</div><button class="btn" onclick="location.href='/auth/youtube'">Connect / Switch YouTube</button></div></div>
+<div id="v-set" class="hide"><div class="card"><div style="font-weight:700;margin-bottom:6px">YouTube Shorts Connection</div><div style="font-size:12px;color:#A1A1AA;margin-bottom:10px">Authorize your YouTube channel once for automatic uploads.</div><button class="btn" onclick="location.href='/auth/youtube'">Connect / Switch YouTube</button></div></div>
 <div class="nav"><button class="nb act" onclick="tab('home',this)">Home</button><button class="nb" onclick="tab('cal',this)">Calendar</button><button class="nb" onclick="tab('set',this)">Settings</button></div>
 <div id="mod" class="mbg"><div class="mcard"><div style="font-weight:700;margin-bottom:8px">Edit Title & Description</div><input id="et" placeholder="Title"><textarea id="ed" rows="3" placeholder="Description"></textarea><input id="eh" placeholder="Hashtags (space separated)"><div style="display:flex;gap:8px"><button class="sm" style="flex:1;padding:10px;background:#27273A;color:#fff" onclick="mod.style.display='none'">Cancel</button><button class="sm" style="flex:1;padding:10px;background:#8B5CF6;color:#fff" onclick="saveEd()">Save</button></div></div></div>
 <script>
 let curId=null;
 function tab(t,b){['home','cal','set'].forEach(x=>document.getElementById('v-'+x).classList.add('hide'));document.getElementById('v-'+t).classList.remove('hide');document.querySelectorAll('.nb').forEach(x=>x.classList.remove('act'));b.classList.add('act');if(t==='cal')load();}
-async function up(files){if(!files.length)return;st.textContent='Uploading '+files.length+' video(s)...';const fd=new FormData();for(const x of files)fd.append('videos',x);const r=await fetch('/api/videos/bulk-upload',{method:'POST',body:fd});const d=await r.json();st.textContent=d.message||d.error;setTimeout(()=>{tab('cal',document.querySelectorAll('.nb')[1]);setTimeout(load,8000);},1500);}
+async function up(files){if(!files.length)return;st.textContent='Uploading '+files.length+' video(s)...';const fd=new FormData();fd.append('perDay',pd.value);for(const x of files)fd.append('videos',x);const r=await fetch('/api/videos/bulk-upload',{method:'POST',body:fd});const d=await r.json();st.textContent=d.message||d.error;setTimeout(()=>{tab('cal',document.querySelectorAll('.nb')[1]);setTimeout(load,8000);},1500);}
 async function del(id){await fetch('/api/queue/'+id,{method:'DELETE'});load();}
 async function pubNow(id,b){b.textContent='Uploading...';b.disabled=true;await fetch('/api/queue/'+id+'/publish-now',{method:'POST'});load();}
 function openEd(id,t,d,h){curId=id;et.value=t;ed.value=d;eh.value=h;mod.style.display='flex';}
@@ -160,12 +165,11 @@ cron.schedule('* * * * *', async () => {
   for (const item of db.queue) {
     if (item.status !== 'scheduled' || new Date(item.scheduledAt) > now) continue;
     item.status = 'publishing'; await saveDb(db);
-    try {
-      await publishItem(item, db);
-      item.status = 'published'; item.error = null;
-    } catch (e) { item.status = 'failed'; item.error = e.message; }
+    try { await publishItem(item, db); item.status = 'published'; item.error = null; }
+    catch (e) { item.status = 'failed'; item.error = e.message; }
     await saveDb(db);
   }
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('ShoUpload Backend Permanent Mode Live'));
+    

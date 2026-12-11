@@ -23,6 +23,7 @@ if (process.env.CLOUDINARY_URL) cloudinary.config({ secure: true });
 let stateCol = null;
 let db = { channels: [], queue: [] };
 
+const chName = c => (c ? (c.name || c.title || 'YouTube Channel') : 'Main Channel');
 const resolveChannel = id => (!db.channels.length ? null : (!id || id === 'default' ? db.channels[0] : db.channels.find(c => c.id === id) || null));
 const normKey = id => (!id || id === 'default' ? (db.channels[0]?.id || 'default') : id);
 
@@ -92,7 +93,7 @@ app.get('/auth/youtube/callback', async (req, res) => {
     const me = await yt.channels.list({ part: 'snippet', mine: true });
     const ch = me.data.items?.[0];
     if (!ch) return res.status(400).send('No YouTube channel found.');
-    const entry = { id: ch.id, title: ch.snippet?.title || 'YouTube Channel', tokens };
+    const entry = { id: ch.id, name: ch.snippet?.title || 'YouTube Channel', title: ch.snippet?.title || 'YouTube Channel', tokens };
     const idx = db.channels.findIndex(c => c.id === entry.id);
     if (idx >= 0) db.channels[idx] = { ...db.channels[idx], ...entry }; else db.channels.push(entry);
     await saveDB();
@@ -100,7 +101,7 @@ app.get('/auth/youtube/callback', async (req, res) => {
   } catch (e) { res.status(500).send('YouTube Auth Error: ' + e.message); }
 });
 
-app.get('/api/channels', (req, res) => res.json({ channels: db.channels.map(c => ({ id: c.id, title: c.title })) }));
+app.get('/api/channels', (req, res) => res.json({ channels: db.channels.map(c => ({ id: c.id, title: chName(c) })) }));
 app.delete('/api/channels/:id', async (req, res) => { db.channels = db.channels.filter(c => c.id !== req.params.id); await saveDB(); res.json({ ok: true }); });
 app.get('/api/queue', (req, res) => res.json({ queue: [...db.queue].sort((a, b) => new Date(a.scheduledAt || 0) - new Date(b.scheduledAt || 0)) }));
 
@@ -113,7 +114,7 @@ app.patch('/api/queue/:id', async (req, res) => {
   if (hashtags !== undefined) item.hashtags = hashtags;
   if (captions !== undefined) item.captions = captions;
   if (scheduledAt !== undefined) item.scheduledAt = new Date(scheduledAt).toISOString();
-  if (channelId !== undefined) { const ch = resolveChannel(channelId); if (ch) { item.channelId = ch.id; item.channelTitle = ch.title; } }
+  if (channelId !== undefined) { const ch = resolveChannel(channelId); if (ch) { item.channelId = ch.id; item.channelTitle = chName(ch); item.channelName = chName(ch); } }
   await saveDB(); res.json({ ok: true, item });
 });
 
@@ -152,7 +153,7 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 30), async (req, res)
     const files = req.files || [];
     if (!files.length) return res.status(400).json({ error: 'No videos uploaded' });
     const perDay = Number(req.body.perDay) === 2 ? 2 : 1, ch = resolveChannel(req.body.channelId);
-    const channelId = ch ? ch.id : 'default', channelTitle = ch ? ch.title : 'Main Channel';
+    const channelId = ch ? ch.id : 'default', channelTitle = chName(ch);
     const slots = getNextSlots(files.length, perDay, channelId), created = [];
     for (let i = 0; i < files.length; i++) {
       const f = files[i]; let videoUrl = '', thumbUrl = '', publicId = '';
@@ -160,7 +161,7 @@ app.post('/api/videos/bulk-upload', upload.array('videos', 30), async (req, res)
         const up = await cloudinary.uploader.upload(f.path, { resource_type: 'video', folder: 'shoupload' });
         videoUrl = up.secure_url; publicId = up.public_id; thumbUrl = up.secure_url.replace(/\.[^/.]+$/, '.jpg');
       }
-      const item = { id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`, channelId, channelTitle, originalName: f.originalname, videoUrl, thumbUrl, publicId, title: f.originalname.replace(/\.[^/.]+$/, '') + ' #Shorts', description: 'Processing AI metadata...', hashtags: '#Shorts', captions: ['00:00 Generating captions...'], scheduledAt: slots[i], status: 'processing', createdAt: new Date().toISOString() };
+      const item = { id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`, channelId, channelTitle, channelName: channelTitle, originalName: f.originalname, videoUrl, thumbUrl, publicId, title: f.originalname.replace(/\.[^/.]+$/, '') + ' #Shorts', description: 'Processing AI metadata...', hashtags: '#Shorts', captions: ['00:00 Generating captions...'], scheduledAt: slots[i], status: 'processing', createdAt: new Date().toISOString() };
       db.queue.push(item); created.push(item);
       analyzeWithGemini(f.path, f.originalname).then(async m => {
         const tg = db.queue.find(q => q.id === item.id);
@@ -175,15 +176,17 @@ let publishing = false;
 async function publishItem(item) {
   const ch = resolveChannel(item.channelId);
   if (!ch) { item.status = 'failed'; item.error = 'Connected channel not found'; await saveDB(); throw new Error(item.error); }
+  const vUrl = item.videoUrl || item.cloudinaryUrl || item.url;
+  if (!vUrl) { item.status = 'failed'; item.error = 'Video URL missing'; await saveDB(); throw new Error(item.error); }
   const oa = getOAuth(); oa.setCredentials(ch.tokens);
   const yt = google.youtube({ version: 'v3', auth: oa });
-  const videoResp = await axios.get(item.videoUrl, { responseType: 'stream' });
+  const videoResp = await axios.get(vUrl, { responseType: 'stream' });
   const up = await yt.videos.insert({
     part: 'snippet,status',
     requestBody: { snippet: { title: (item.title || 'Short #Shorts').slice(0, 100), description: `${item.description || ''}\n\n${item.hashtags || ''}`.trim(), categoryId: '22' }, status: { privacyStatus: 'public', selfDeclaredMadeForKids: false } },
     media: { body: videoResp.data }
   });
-  item.status = 'published'; item.youtubeVideoId = up.data.id; item.publishedAt = new Date().toISOString(); item.channelId = ch.id; item.channelTitle = ch.title;
+  item.status = 'published'; item.youtubeVideoId = up.data.id; item.publishedAt = new Date().toISOString(); item.channelId = ch.id; item.channelTitle = chName(ch); item.channelName = chName(ch);
   await saveDB(); return up.data.id;
 }
 
@@ -220,26 +223,29 @@ let Q=[],CHS=[],edId=null,calF='all';
 const esc=s=>String(s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
 const go=t=>['home','cal','set'].forEach(k=>{document.getElementById('tab-'+k).classList.toggle('hide',k!==t);document.getElementById('n-'+k).classList.toggle('act',k===t);});
 const fmt=iso=>iso?new Date(iso).toLocaleString('en-IN',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true}):'';
+const chName=c=>c?(c.name||c.title||'YouTube Channel'):'Main Channel';
 const chKey=q=>(!q.channelId||q.channelId==='default')?(CHS[0]?CHS[0].id:'default'):q.channelId;
+const capStr=a=>Array.isArray(a)?a.map(x=>typeof x==='string'?x:((x.time||x.timestamp||'')+' '+(x.text||x.caption||'')).trim()).filter(Boolean).join(NL):(a||'');
+const getThumb=q=>q.thumbUrl||q.thumbnailUrl||((q.cloudinaryUrl||q.url||q.videoUrl||'').replace(/[.][^/.]+$/,'.jpg'));
 function setCalFIdx(idx){calF=idx<0?'all':CHS[idx].id;renderQ();}
 async function loadAll(){
   const [cr,qr]=await Promise.all([fetch('/api/channels'),fetch('/api/queue')]);
   const cd=await cr.json(),qd=await qr.json(); CHS=cd.channels||[]; Q=qd.queue||[];
-  const opts=CHS.length?CHS.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.title)+'</option>').join(''):'<option value="default">No channel connected</option>';
+  const opts=CHS.length?CHS.map(c=>'<option value="'+esc(c.id)+'">'+esc(chName(c))+'</option>').join(''):'<option value="default">No channel connected</option>';
   document.getElementById('selCh').innerHTML=opts; document.getElementById('edCh').innerHTML=opts;
-  document.getElementById('chList').innerHTML=CHS.length?CHS.map((c,i)=>'<div class="ch-row"><span>'+esc(c.title)+'</span><button class="b-del" onclick="delCh('+i+')">Remove</button></div>').join(''):'<div style="color:#9CA3AF;font-size:13px">No channel connected yet.</div>';
+  document.getElementById('chList').innerHTML=CHS.length?CHS.map((c,i)=>'<div class="ch-row"><span>'+esc(chName(c))+'</span><button class="b-del" onclick="delCh('+i+')">Remove</button></div>').join(''):'<div style="color:#9CA3AF;font-size:13px">No channel connected yet.</div>';
   renderQ();
 }
 function renderQ(){
   const pBox=document.getElementById('calPills'), box=document.getElementById('calList');
-  const pList=[{id:'all',title:'All ('+Q.length+')'}].concat(CHS.map(c=>({id:c.id,title:c.title+' ('+Q.filter(q=>chKey(q)===c.id).length+')'})));
+  const pList=[{id:'all',title:'All ('+Q.length+')'}].concat(CHS.map(c=>({id:c.id,title:chName(c)+' ('+Q.filter(q=>chKey(q)===c.id).length+')'})));
   pBox.innerHTML=pList.map((p,idx)=>'<button class="pill '+(calF===p.id?'act':'')+'" onclick="setCalFIdx('+(idx-1)+')">'+esc(p.title)+'</button>').join('');
   const list=Q.map((q,i)=>({q,i})).filter(x=>calF==='all'||chKey(x.q)===calF);
   if(!list.length){box.innerHTML='<div class="card" style="text-align:center;color:#9CA3AF">No videos for this channel yet.</div>';return;}
   const today=new Date().toDateString();
   box.innerHTML=list.map(({q,i},idx)=>{
-    const isT=q.scheduledAt&&new Date(q.scheduledAt).toDateString()===today, caps=Array.isArray(q.captions)?q.captions.join(NL):(q.captions||'');
-    return '<div class="card '+(isT&&idx===0?'spot':'')+'">'+(isT&&idx===0?'<div class="lbl">UPLOADING TODAY</div>':'')+'<div class="ch-tag">'+esc(q.channelTitle||(CHS[0]?CHS[0].title:'Main Channel'))+'</div><div class="row">'+(q.thumbUrl?'<img class="thumb" src="'+esc(q.thumbUrl)+'">':'')+'<div style="flex:1;min-width:0"><div class="ttl">'+esc(q.title)+'</div><div class="dsc">'+esc(q.description)+'</div><div class="tags">'+esc(q.hashtags)+'</div><div class="meta '+esc(q.status)+'">'+esc(fmt(q.scheduledAt))+' • '+esc(q.status)+'</div></div></div>'+(caps?'<div class="caps">'+esc(caps)+'</div>':'')+'<div class="acts"><button class="b-pub" onclick="pubNow('+i+')">Publish Now</button><button class="b-ed" onclick="openEd('+i+')">Edit</button><button class="b-del" onclick="delQ('+i+')">Delete</button></div></div>';
+    const isT=q.scheduledAt&&new Date(q.scheduledAt).toDateString()===today, caps=capStr(q.captions), th=getThumb(q);
+    return '<div class="card '+(isT&&idx===0?'spot':'')+'">'+(isT&&idx===0?'<div class="lbl">UPLOADING TODAY</div>':'')+'<div class="ch-tag">'+esc(q.channelName||q.channelTitle||chName(CHS.find(c=>c.id===chKey(q))))+'</div><div class="row">'+(th?'<img class="thumb" src="'+esc(th)+'">':'')+'<div style="flex:1;min-width:0"><div class="ttl">'+esc(q.title)+'</div><div class="dsc">'+esc(q.description)+'</div><div class="tags">'+esc(q.hashtags)+'</div><div class="meta '+esc(q.status)+'">'+esc(fmt(q.scheduledAt))+' • '+esc(q.status)+'</div></div></div>'+(caps?'<div class="caps">'+esc(caps)+'</div>':'')+'<div class="acts"><button class="b-pub" onclick="pubNow('+i+')">Publish Now</button><button class="b-ed" onclick="openEd('+i+')">Edit</button><button class="b-del" onclick="delQ('+i+')">Delete</button></div></div>';
   }).join('');
 }
 async function doUpload(){
@@ -253,7 +259,7 @@ async function doUpload(){
 function openEd(i){
   const q=Q[i]; if(!q)return; edId=q.id;
   document.getElementById('edTitle').value=q.title||''; document.getElementById('edDesc').value=q.description||''; document.getElementById('edTags').value=q.hashtags||'';
-  document.getElementById('edCaps').value=Array.isArray(q.captions)?q.captions.join(NL):(q.captions||'');
+  document.getElementById('edCaps').value=capStr(q.captions);
   if(q.scheduledAt){const d=new Date(q.scheduledAt);document.getElementById('edTime').value=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
   if(q.channelId)document.getElementById('edCh').value=q.channelId;
   document.getElementById('edModal').classList.remove('hide');

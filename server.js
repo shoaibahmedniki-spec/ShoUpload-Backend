@@ -230,4 +230,63 @@ app.get('/app', (req, res) => res.send(`<!DOCTYPE html><html><head><meta charset
 <div class="hdr"><div class="logo">ShoUpload <span class="badge">AI</span></div><button class="btn-sm" onclick="loadAll()">Refresh</button></div>
 <div id="tab-home"><div class="card"><div class="lbl">Select YouTube Channel</div><select id="selCh"></select><div class="lbl">Daily Upload Speed</div><select id="selFreq"><option value="1">1 Video / Day (6:30 PM IST)</option><option value="2">2 Videos / Day (1:00 PM &amp; 6:30 PM IST)</option></select><div class="lbl">Credit (Blank chhodo toh AI khud detect karega)</div><input id="inpCredit" placeholder="e.g. @ishowspeed (optional)"><input type="file" id="vidInput" accept="video/*" multiple class="hide" onchange="doUpload()"><button class="btn-pri" id="upBtn" onclick="document.getElementById('vidInput').click()">+ Upload Shorts (1-30 Videos)</button><div id="upStat" style="margin-top:10px;font-size:13px;color:#A78BFA;text-align:center"></div></div></div>
 <div id="tab-cal" class="hide"><div id="calPills" class="pills"></div><div id="calList"></div></div>
-<div id="tab-set" class="hide"><div class="card"><div class="lbl" style="font-size:13px;color:#fff;text-transform:none;margin-bottom:12px">Connected YouTube Channels</div><div id="chList"></div><p style="font-size:12px;color:#9CA3AF;margin:10px 0 14px">To add another channel, open <b>shoupload-backend.onrender.com/auth/youtube</b> in Chrome and sign in with that channel.</p><button class="btn-pri" onclick="window.open('/auth/youtube','_blank')">+ Add An
+<div id="tab-set" class="hide"><div class="card"><div class="lbl" style="font-size:13px;color:#fff;text-transform:none;margin-bottom:12px">Connected YouTube Channels</div><div id="chList"></div><p style="font-size:12px;color:#9CA3AF;margin:10px 0 14px">To add another channel, open <b>shoupload-backend.onrender.com/auth/youtube</b> in Chrome and sign in with that channel.</p><button class="btn-pri" onclick="window.open('/auth/youtube','_blank')">+ Add Another YouTube Channel</button></div></div>
+<div id="edModal" class="modal hide"><div class="modal-box"><div class="lbl">Edit Scheduled Short</div><input id="edHook" placeholder="Hook (3-5 words)"><input id="edTitle" placeholder="Title"><textarea id="edDesc" rows="3" placeholder="Description"></textarea><input id="edCredit" placeholder="Credit (e.g. @ishowspeed)"><input id="edTags" placeholder="Hashtags (3-5 space separated)"><input id="edSeo" placeholder="SEO Tags (comma separated)"><textarea id="edCaps" rows="4" placeholder="Captions"></textarea><input type="datetime-local" id="edTime"><select id="edCh"></select><div class="acts"><button class="btn-pri" style="flex:1" onclick="saveEd()">Save</button><button class="btn-sm" onclick="closeEd()">Cancel</button></div></div></div>
+<div class="nav"><button id="n-home" class="act" onclick="go('home')">Home</button><button id="n-cal" onclick="go('cal')">Calendar</button><button id="n-set" onclick="go('set')">Settings</button></div>
+<script>
+const NL=String.fromCharCode(10);
+let Q=[],CHS=[],edId=null,calF='all';
+const esc=s=>String(s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
+const go=t=>['home','cal','set'].forEach(k=>{document.getElementById('tab-'+k).classList.toggle('hide',k!==t);document.getElementById('n-'+k).classList.toggle('act',k===t);});
+const fmt=iso=>iso?new Date(iso).toLocaleString('en-IN',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true}):'';
+const chName=c=>c?(c.name||c.title||'YouTube Channel'):'Main Channel';
+const chKey=q=>(!q.channelId||q.channelId==='default')?(CHS[0]?CHS[0].id:'default'):q.channelId;
+const capStr=a=>Array.isArray(a)?a.map(x=>typeof x==='string'?x:((x.time||x.timestamp||'')+' '+(x.text||x.caption||'')).trim()).filter(Boolean).join(NL):(a||'');
+const getThumb=q=>q.thumbUrl||q.thumbnailUrl||((q.cloudinaryUrl||q.url||q.videoUrl||'').replace(/[.][^/.]+$/,'.jpg'));
+function setCalFIdx(idx){calF=idx<0?'all':CHS[idx].id;renderQ();}
+async function loadAll(){
+  const [cr,qr]=await Promise.all([fetch('/api/channels'),fetch('/api/queue')]);
+  const cd=await cr.json(),qd=await qr.json(); CHS=cd.channels||[]; Q=qd.queue||[];
+  const opts=CHS.length?CHS.map(c=>'<option value="'+esc(c.id)+'">'+esc(chName(c))+'</option>').join(''):'<option value="default">No channel connected</option>';
+  document.getElementById('selCh').innerHTML=opts; document.getElementById('edCh').innerHTML=opts;
+  document.getElementById('chList').innerHTML=CHS.length?CHS.map((c,i)=>'<div class="ch-row"><span>'+esc(chName(c))+'</span><button class="b-del" onclick="delCh('+i+')">Remove</button></div>').join(''):'<div style="color:#9CA3AF;font-size:13px">No channel connected yet.</div>';
+  renderQ();
+}
+function renderQ(){
+  const pBox=document.getElementById('calPills'), box=document.getElementById('calList');
+  const pList=[{id:'all',title:'All ('+Q.length+')'}].concat(CHS.map(c=>({id:c.id,title:chName(c)+' ('+Q.filter(q=>chKey(q)===c.id).length+')'})));
+  pBox.innerHTML=pList.map((p,idx)=>'<button class="pill '+(calF===p.id?'act':'')+'" onclick="setCalFIdx('+(idx-1)+')">'+esc(p.title)+'</button>').join('');
+  const list=Q.map((q,i)=>({q,i})).filter(x=>calF==='all'||chKey(x.q)===calF);
+  if(!list.length){box.innerHTML='<div class="card" style="text-align:center;color:#9CA3AF">No videos for this channel yet.</div>';return;}
+  const today=new Date().toDateString();
+  box.innerHTML=list.map(({q,i},idx)=>{
+    const isT=q.scheduledAt&&new Date(q.scheduledAt).toDateString()===today, caps=capStr(q.captions), th=getThumb(q), seo=Array.isArray(q.tags)?q.tags.join(', '):(q.tags||'');
+    return '<div class="card '+(isT&&idx===0?'spot':'')+'">'+(isT&&idx===0?'<div class="lbl">UPLOADING TODAY</div>':'')+'<div class="ch-tag">'+esc(q.channelName||q.channelTitle||chName(CHS.find(c=>c.id===chKey(q))))+'</div>'+(q.hook?'<div class="hook-tag">HOOK: '+esc(q.hook)+'</div>':'')+'<div class="row">'+(th?'<img class="thumb" src="'+esc(th)+'">':'')+'<div style="flex:1;min-width:0"><div class="ttl">'+esc(q.title)+'</div><div class="dsc">'+esc(q.description)+'</div>'+(q.credit?'<div class="cr-tag">Credit: '+esc(q.credit)+'</div>':'')+'<div class="tags">'+esc(q.hashtags)+'</div>'+(seo?'<div class="seo-tag">Tags: '+esc(seo)+'</div>':'')+'<div class="meta '+esc(q.status)+'">'+esc(fmt(q.scheduledAt))+' • '+esc(q.status)+'</div></div></div>'+(caps?'<div class="caps">'+esc(caps)+'</div>':'')+'<div class="acts"><button class="b-pub" onclick="pubNow('+i+')">Publish Now</button><button class="b-ed" onclick="openEd('+i+')">Edit</button><button class="b-del" onclick="delQ('+i+')">Delete</button></div></div>';
+  }).join('');
+}
+async function doUpload(){
+  const files=document.getElementById('vidInput').files; if(!files.length)return;
+  const btn=document.getElementById('upBtn'),st=document.getElementById('upStat'); btn.disabled=true; st.textContent='Uploading '+files.length+' video(s)...';
+  const fd=new FormData(); fd.append('channelId',document.getElementById('selCh').value); fd.append('perDay',document.getElementById('selFreq').value); fd.append('credit',document.getElementById('inpCredit').value);
+  for(const f of files)fd.append('videos',f);
+  try{const r=await fetch('/api/videos/bulk-upload',{method:'POST',body:fd});const d=await r.json();st.textContent=d.ok?'Uploaded '+d.count+' video(s)! AI metadata generating...':'Error: '+(d.error||'Failed');await loadAll();go('cal');}catch(e){st.textContent='Upload error: '+e.message;}
+  btn.disabled=false; document.getElementById('vidInput').value='';
+}
+function openEd(i){
+  const q=Q[i]; if(!q)return; edId=q.id;
+  document.getElementById('edHook').value=q.hook||'';
+  document.getElementById('edTitle').value=q.title||''; document.getElementById('edDesc').value=q.description||''; document.getElementById('edCredit').value=q.credit||''; document.getElementById('edTags').value=q.hashtags||''; document.getElementById('edSeo').value=Array.isArray(q.tags)?q.tags.join(', '):(q.tags||'');
+  document.getElementById('edCaps').value=capStr(q.captions);
+  if(q.scheduledAt){const d=new Date(q.scheduledAt);document.getElementById('edTime').value=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
+  if(q.channelId)document.getElementById('edCh').value=q.channelId;
+  document.getElementById('edModal').classList.remove('hide');
+}
+function closeEd(){document.getElementById('edModal').classList.add('hide');edId=null;}
+async function saveEd(){if(!edId)return;await fetch('/api/queue/'+edId,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({hook:document.getElementById('edHook').value,title:document.getElementById('edTitle').value,description:document.getElementById('edDesc').value,credit:document.getElementById('edCredit').value,hashtags:document.getElementById('edTags').value,tags:document.getElementById('edSeo').value,captions:document.getElementById('edCaps').value.split(NL).filter(Boolean),scheduledAt:new Date(document.getElementById('edTime').value).toISOString(),channelId:document.getElementById('edCh').value})});closeEd();loadAll();}
+async function delQ(i){const q=Q[i];if(!q||!confirm('Delete this video?'))return;await fetch('/api/queue/'+q.id,{method:'DELETE'});loadAll();}
+async function pubNow(i){const q=Q[i];if(!q||!confirm('Publish to YouTube right now?'))return;const r=await fetch('/api/queue/'+q.id+'/publish-now',{method:'POST'});const d=await r.json();alert(d.ok?'Published!':'Error: '+d.error);loadAll();}
+async function delCh(i){const c=CHS[i];if(!c||!confirm('Remove this channel?'))return;await fetch('/api/channels/'+c.id,{method:'DELETE'});loadAll();}
+loadAll();
+</script></body></html>`));
+
+initMongo().catch(console.error).finally(() => app.listen(PORT, () => console.log('ShoUpload Backend Multi-Channel Live', PORT)));
